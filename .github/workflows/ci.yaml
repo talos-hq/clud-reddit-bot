@@ -22,14 +22,14 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24.18.0
+          cache: npm
       - name: Install Dependencies
-        run: npm install --no-fund
-      - parallel:
-          - name: Typecheck
-            run: npm run test:types
-          - name: Lint
-            run: npm run lint
-          - name: Unit Test
-            run: npm run test:unit
-          - name: Build
-            run: npm run build
+        run: npm ci --no-fund
+      - name: Typecheck
+        run: npm run test:types
+      - name: Lint
+        run: npm run lint
+      - name: Unit Test
+        run: npm run test:unit
+      - name: Build
+        run: npm run build
