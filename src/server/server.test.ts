@@ -85,6 +85,14 @@ async function postJson(path: string, body: unknown): Promise<Response> {
   })
 }
 
+async function postRaw(path: string, body: string): Promise<Response> {
+  return await fetch(`${serverURL}/${path}`, {
+    body,
+    headers: {'Content-Type': 'application/json'},
+    method: 'POST',
+  })
+}
+
 test('health', async () => {
   const rsp = await fetch(`${serverURL}/${Endpoint.Health}`)
   assert.equal(rsp.status, 200)
@@ -141,13 +149,75 @@ test('external ingest creates a post', async () => {
   assert.equal(submitted.length, 1)
 })
 
-test('external ingest dedupes on idempotencyKey', async () => {
+test('external ingest dedupes on idempotencyKey without leaking stack', async () => {
   const payload = {idempotencyKey: 'run-1', text: 'body', title: 'Run 1'}
   assert.equal((await postJson(Endpoint.ExternalIngest, payload)).status, 200)
   const dup = await postJson(Endpoint.ExternalIngest, payload)
   assert.equal(dup.status, 500)
-  assert.match(((await dup.json()) as ErrorRsp).error, /already ingested/)
+  const body = (await dup.json()) as ErrorRsp
+  assert.match(body.error, /already ingested/)
+  assert.doesNotMatch(body.error, /\n\s+at\s+/)
+  assert.doesNotMatch(body.error, /server\.ts/)
   assert.equal(submitted.length, 1)
+})
+
+test('external ingest rejects malformed JSON with 400', async () => {
+  const empty = await postRaw(Endpoint.ExternalIngest, '')
+  assert.equal(empty.status, 400)
+  assert.equal(((await empty.json()) as ErrorRsp).status, 400)
+
+  const broken = await postRaw(Endpoint.ExternalIngest, '{not-json')
+  assert.equal(broken.status, 400)
+  assert.match(((await broken.json()) as ErrorRsp).error, /invalid JSON/)
+
+  const arr = await postJson(Endpoint.ExternalIngest, ['nope'])
+  assert.equal(arr.status, 400)
+  assert.match(((await arr.json()) as ErrorRsp).error, /JSON object/)
+
+  const nul = await postJson(Endpoint.ExternalIngest, null)
+  assert.equal(nul.status, 400)
+  assert.equal(submitted.length, 0)
+})
+
+test('external ingest rejects invalid field types and missing content with 400', async () => {
+  const badTitle = await postJson(Endpoint.ExternalIngest, {
+    title: 123,
+    text: 'ok',
+  })
+  assert.equal(badTitle.status, 400)
+  assert.match(((await badTitle.json()) as ErrorRsp).error, /title/)
+
+  const badKey = await postJson(Endpoint.ExternalIngest, {
+    title: 'Run 2',
+    text: 'ok',
+    idempotencyKey: true,
+  })
+  assert.equal(badKey.status, 400)
+  assert.match(((await badKey.json()) as ErrorRsp).error, /idempotencyKey/)
+
+  const missingBody = await postJson(Endpoint.ExternalIngest, {title: 'Only'})
+  assert.equal(missingBody.status, 400)
+  assert.match(((await missingBody.json()) as ErrorRsp).error, /text or url/)
+
+  const missingTitle = await postJson(Endpoint.ExternalIngest, {
+    url: 'https://example.com',
+  })
+  assert.equal(missingTitle.status, 400)
+  assert.match(((await missingTitle.json()) as ErrorRsp).error, /title/)
+  assert.equal(submitted.length, 0)
+})
+
+test('form submit rejects malformed JSON and invalid fields with 400', async () => {
+  const broken = await postRaw(Endpoint.OnFormCludRun, '{bad')
+  assert.equal(broken.status, 400)
+
+  const badField = await postJson(Endpoint.OnFormCludRun, {
+    title: 42,
+    body: 'summary',
+  })
+  assert.equal(badField.status, 400)
+  assert.match(((await badField.json()) as ErrorRsp).error, /title/)
+  assert.equal(submitted.length, 0)
 })
 
 test('wrong method', async () => {
