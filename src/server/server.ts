@@ -30,6 +30,10 @@ const WELCOME_TEXT = [
   'approval; until then posts go up through that menu.',
 ].join('\n')
 
+class BadRequestError extends Error {
+  readonly status = 400 as const
+}
+
 export async function onReq(
   reqMsg: IncomingMessage,
   rspMsg: ServerResponse,
@@ -37,9 +41,19 @@ export async function onReq(
   try {
     await route(reqMsg, rspMsg)
   } catch (err) {
-    const msg = `server error; ${err instanceof Error ? err.stack : err}`
-    console.error(msg)
-    writeJson<ErrorRsp>(500, {error: msg, status: 500}, rspMsg)
+    if (err instanceof BadRequestError) {
+      writeJson<ErrorRsp>(
+        err.status,
+        {error: err.message, status: err.status},
+        rspMsg,
+      )
+      return
+    }
+    const detail = err instanceof Error ? (err.stack ?? err.message) : `${err}`
+    console.error(`server error; ${detail}`)
+    const clientMsg =
+      err instanceof Error ? err.message : 'internal server error'
+    writeJson<ErrorRsp>(500, {error: clientMsg, status: 500}, rspMsg)
   }
 }
 
@@ -185,8 +199,8 @@ async function routeMenuWebhook(): Promise<UiResponse> {
 }
 
 async function routeFormCludRun(reqMsg: IncomingMessage): Promise<UiResponse> {
-  const values = await readJson<CludRunFormValues>(reqMsg)
-  const title = (values.title ?? '').trim()
+  const values = await readJson(reqMsg, parseCludRunFormValues)
+  const title = values.title.trim()
   const body = (values.body ?? '').trim()
   const url = (values.url ?? '').trim()
 
@@ -223,16 +237,13 @@ function absolutePermalink(permalink: string): string {
 async function routeExternalIngest(
   reqMsg: IncomingMessage,
 ): Promise<IngestRsp> {
-  const body = await readBody(reqMsg, MAX_INGEST_BYTES)
-  if (!body) throw Error('empty request body')
-
-  const req = JSON.parse(body) as IngestReq
+  const req = await readJson(reqMsg, parseIngestReq)
   const text = (req.text ?? '').trim()
   const url = (req.url ?? '').trim()
   const title = (req.title ?? firstLine(text)).trim()
 
-  if (!title) throw Error('title is required')
-  if (!text && !url) throw Error('text or url is required')
+  if (!title) throw new BadRequestError('title is required')
+  if (!text && !url) throw new BadRequestError('text or url is required')
 
   const key = (req.idempotencyKey ?? '').trim()
   if (key && !(await dbClaimIdempotencyKey(key))) {
@@ -272,9 +283,65 @@ function firstLine(text: string): string {
   return line.replace(/^#+\s*/, '').slice(0, 300)
 }
 
-async function readJson<T>(reqMsg: IncomingMessage): Promise<T> {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function optionalStringField(
+  obj: Record<string, unknown>,
+  field: string,
+): string | undefined {
+  const value = obj[field]
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') {
+    throw new BadRequestError(`field "${field}" must be a string`)
+  }
+  return value
+}
+
+function parseIngestReq(raw: unknown): IngestReq {
+  if (!isRecord(raw)) {
+    throw new BadRequestError('request body must be a JSON object')
+  }
+  const title = optionalStringField(raw, 'title')
+  const text = optionalStringField(raw, 'text')
+  const url = optionalStringField(raw, 'url')
+  const idempotencyKey = optionalStringField(raw, 'idempotencyKey')
+  return {
+    ...(title !== undefined ? {title} : {}),
+    ...(text !== undefined ? {text} : {}),
+    ...(url !== undefined ? {url} : {}),
+    ...(idempotencyKey !== undefined ? {idempotencyKey} : {}),
+  }
+}
+
+function parseCludRunFormValues(raw: unknown): CludRunFormValues {
+  if (!isRecord(raw)) {
+    throw new BadRequestError('request body must be a JSON object')
+  }
+  const title = optionalStringField(raw, 'title') ?? ''
+  const url = optionalStringField(raw, 'url')
+  const body = optionalStringField(raw, 'body')
+  return {
+    title,
+    ...(url !== undefined ? {url} : {}),
+    ...(body !== undefined ? {body} : {}),
+  }
+}
+
+async function readJson<T>(
+  reqMsg: IncomingMessage,
+  parse: (raw: unknown) => T,
+): Promise<T> {
   const body = await readBody(reqMsg, MAX_INGEST_BYTES)
-  return JSON.parse(body) as T
+  if (!body) throw new BadRequestError('empty request body')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(body)
+  } catch {
+    throw new BadRequestError('invalid JSON body')
+  }
+  return parse(parsed)
 }
 
 async function readBody(
@@ -286,7 +353,9 @@ async function readBody(
   for await (const chunk of reqMsg) {
     const buf = chunk as Uint8Array
     size += buf.length
-    if (size > limit) throw Error(`request body exceeds ${limit} bytes`)
+    if (size > limit) {
+      throw new BadRequestError(`request body exceeds ${limit} bytes`)
+    }
     chunks.push(buf)
   }
   return Buffer.concat(chunks).toString('utf8')
